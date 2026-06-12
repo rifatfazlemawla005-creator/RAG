@@ -1,0 +1,83 @@
+import logging
+import chromadb
+import ollama
+
+# Setup Logging profesional
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+def dapatkan_embedding(teks):
+    """Fungsi pembentuk vektor via Nomic (Ilmu Bab 3 & 4)"""
+    respon = ollama.embeddings(model="nomic-embed-text", prompt=teks)
+    return respon["embedding"]
+
+def jalankan_aplikasi_rag():
+    path_database = r"E:\GateZero\T_Chatbot\mydatabase_statistika"
+    nama_koleksi = "modul_statistika_nonparam"
+    
+    # 1. Koneksi ke Brankas ChromaDB
+    chroma_client = chromadb.PersistentClient(path=path_database)
+    koleksi = chroma_client.get_collection(name=nama_koleksi)
+    
+    print("\n=======================================================")
+    print("🤖 CHATBOT RAG MODUL STATISTIKA (OFFLINE & LOKAL) READY")
+    print("=======================================================\n")
+    
+    while True:
+        # Ambil input interaktif dari user
+        pertanyaan_user = input("User (Ketik 'keluar' untuk stop): ")
+        if pertanyaan_user.lower() == 'keluar':
+            print("Terima kasih! Sampai jumpa kembali.")
+            break
+            
+        if not pertanyaan_user.strip():
+            continue
+            
+        logging.info("Memulai proses RAG Pipeline...")
+        
+        # LANGKAH RETRIEVAL (Bab 4)
+        vektor_query = dapatkan_embedding(pertanyaan_user)
+        hasil_db = koleksi.query(query_embeddings=[vektor_query], n_results=2)
+        
+        # Validasi Backend Defensif (Mencegah Crash jika DB kosong)
+        if not hasil_db['documents'] or len(hasil_db['documents'][0]) == 0:
+            print("\nBot: Maaf, pangkalan data internal saya masih kosong.\n")
+            continue
+            
+        # Gabungkan potongan-potongan dokumen yang ditemukan menjadi satu string besar (Konteks)
+        list_konteks = hasil_db['documents'][0]
+        konteks_gabungan = "\n\n".join(list_konteks)
+        
+        # LANGKAH AUGMENTATION (Bab 5)
+        # Merakit instruksi ketat + konteks contekan + pertanyaan user
+        prompt_raksasa = f"""Anda adalah dosen pembimbing praktikum yang ramah. Jawablah pertanyaan mahasiswa berdasarkan KONTEKS YANG DISEDIAKAN di bawah ini. 
+Jika jawabannya tidak ada di dalam konteks, katakan saja: "Maaf dek, materi itu tidak ada di dalam modul praktikum kita." Jangan mengarang jawaban di luar teks!
+
+KONTEKS:
+{konteks_gabungan}
+
+PERTANYAAN MAHASISWA:
+{pertanyaan_user}
+
+JAWABAN DOSEN:"""
+
+        # LANGKAH GENERATION (Bab 5)
+        # Menembak prompt raksasa ke Llama 3 lewat Ollama lokal
+        logging.info("Menghubungi Llama 3 untuk merangkai jawaban...")
+        
+        try:
+            respon_llm = ollama.generate(
+                model="llama3", # Pastikan Anda sudah 'ollama pull llama3' di laptop Anda
+                prompt=prompt_raksasa
+            )
+            
+            # Tampilkan jawaban akhir ke layar user
+            print("\n" + "="*40)
+            print(f"Bot: {respon_llm['response']}")
+            print("="*40 + "\n")
+            
+        except Exception as e:
+            logging.error(f"Gagal generate jawaban dari Llama 3: {e}")
+            print("Bot: Waduh maaf, otak Llama 3 saya sedang mengalami gangguan koneksi lokal.\n")
+
+if __name__ == "__main__":
+    jalankan_aplikasi_rag()
