@@ -1,0 +1,180 @@
+import os
+import logging
+import tkinter as tk
+from tkinter import filedialog
+
+import ollama
+import chromadb
+from langchain_community.document_loaders import PyPDFLoader
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_community.vectorstores import Chroma
+from langchain_community.embeddings import OllamaEmbeddings
+
+# ====================================================================
+# 1. KONFIGURASI LOGGING & ENVIRONMENT
+# ====================================================================
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+# Meredam log request HTTP yang terlalu ramai agar terminal tetap bersih
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+FOLDER_DB = "./mydatabase"
+NAMA_KOLEKSI = "kesehatan_asisten"
+# Kamu bisa ganti ke "deepseek-r1:14b" atau "qwen2.5:32b" jika sudah di-pull
+MODEL_LLM = "qwen2.5:14b" 
+
+# ====================================================================
+# 2. INISIALISASI EMBEDDING & VECTOR STORE (LANGCHAIN)
+# ====================================================================
+# Menggunakan nomic-embed-text untuk standarisasi vector store
+embeddings_model = OllamaEmbeddings(model="nomic-embed-text")
+
+vector_store = Chroma(
+    persist_directory=FOLDER_DB,
+    embedding_function=embeddings_model,
+    collection_name=NAMA_KOLEKSI
+)
+
+# ====================================================================
+# 3. FUNGSI UPLOAD VIA GUI EXPLORER
+# ====================================================================
+def upload_via_explorer():
+    """Membuka Windows Explorer untuk memilih PDF dan menyimpannya ke database lokal"""
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)  # Memaksa jendela pop-up muncul di paling depan
+
+    file_paths = filedialog.askopenfilenames(
+        title="Pilih file PDF Kesehatan kamu (Bisa pilih banyak)", 
+        filetypes=[("PDF files", "*.pdf")]
+    )
+
+    if file_paths:
+        print(f"\n[INFO] Berkas yang dipilih: {len(file_paths)} file.")
+        
+        # Menggunakan chunk_size=700 (Optimal untuk akurasi data & performa PC-mu)
+        text_splitter = RecursiveCharacterTextSplitter(chunk_size=700, chunk_overlap=70)
+
+        for path in file_paths:
+            nama_file = os.path.basename(path)
+            print(f"\n👉 Memproses: {nama_file}...")
+
+            try:
+                # A. Ekstraksi teks halaman PDF
+                loader = PyPDFLoader(path)
+                pages = loader.load()
+
+                # B. Potong menjadi chunks kecil
+                chunks = text_splitter.split_documents(pages)
+
+                # C. Proses Embedding & simpan otomatis ke ChromaDB
+                print(f"⏳ Sedang menghitung embedding untuk {len(chunks)} potongan teks...")
+                vector_store.add_documents(documents=chunks)
+
+                print(f"✅ Berhasil menyimpan database untuk: {nama_file}")
+            except Exception as e:
+                print(f"❌ Gagal memproses file {nama_file}: {e}")
+
+        print("\n🎉 --- SEMUA DATA PDF BERHASIL DIEMBED KE DISK LOKAL ---")
+    else:
+        print("\n⚠️ Upload dibatalkan oleh pengguna.")
+    
+    root.destroy()
+
+# ====================================================================
+# 4. FUNGSI RAG CHATBOT DENGAN MEMORI (REVISI STRUKTUR)
+# ====================================================================
+def rag_chat():
+    """Memulai sesi konsultasi interaktif berbasis dokumen & riwayat chat"""
+    riwayat_chat = [] 
+
+    print("\n" + "="*50)
+    print(f"--- Sesi Chatbot Medis Aktif ({MODEL_LLM}) ---")
+    print("= Tips: Ketik langsung pertanyaan Anda seputar PDF")
+    print("==================================================")
+
+    while True:
+        pertanyaan_user = input("User (Ketik 'keluar' untuk stop): ")
+        if pertanyaan_user.lower() == 'keluar':
+            print("\nSesi diskusi ditutup. Tetap jaga kesehatan! Sampai jumpa.")
+            break
+
+        if not pertanyaan_user.strip():
+            continue
+
+        logging.info("Memulai proses RAG Pipeline...")
+
+        # Deteksi filter sapaan dasar agar tidak buang-buang query ke DB
+        sapaan = ['halo', 'hai', 'p', 'pagi', 'siang', 'malam', 'hello', 'assalamualaikum', 'hi']
+        is_sapaan = pertanyaan_user.lower().strip() in sapaan
+
+        konteks_gabungan = ""
+        if not is_sapaan:
+            # Ambil 4 potongan teks (k=4) yang paling mirip dari ChromaDB
+            hasil_pencarian = vector_store.similarity_search(pertanyaan_user, k=4)
+            
+            if hasil_pencarian:
+                list_konteks = [dok.page_content for dok in hasil_pencarian]
+                konteks_gabungan = "\n\n".join(list_konteks)
+
+        # Prompt Sistem yang dinamis dan fleksibel
+        prompt_sistem = f"""Anda adalah Asisten Medis / Asisten Kesehatan virtual yang cerdas, ramah, dan profesional.
+- Jika pengguna menyapa Anda (seperti halo/hai/pagi), balaslah dengan ramah serta tanyakan keluhan kesehatan apa yang bisa dibantu hari ini.
+- Jika pengguna bertanya hal medis, jawablah dengan mengacu pada KONTEKS DOKUMEN di bawah ini. Gabungkan informasi tersebut dengan cara yang mudah dipahami pasien.
+- Jika informasinya sama sekali tidak ada di KONTEKS DOKUMEN dan bukan sapaan, jawab dengan jujur dan sopan: "Maaf, informasi medis tersebut tidak tercantum dalam dokumen referensi saya." Jangan merekayasa resep atau diagnosis di luar teks!
+
+KONTEKS DOKUMEN MEDIS:
+{konteks_gabungan}"""
+
+        # Menyusun struktur pesan untuk memelihara konteks percakapan (Chat History)
+        messages = [{"role": "system", "content": prompt_sistem}]
+        messages.extend(riwayat_chat)  # Menyuapi ingatan lama ke LLM
+        messages.append({"role": "user", "content": pertanyaan_user})
+
+        try:
+            # Memanggil Ollama Chat API
+            respon_llm = ollama.chat(
+                model=MODEL_LLM, 
+                messages=messages
+            )
+
+            jawaban_bot = respon_llm['message']['content']
+
+            print("\n" + "="*50)
+            print(f"Bot:\n{jawaban_bot}")
+            print("="*50 + "\n")
+
+            # Mencatat percakapan yang baru saja terjadi ke dalam ingatan (Memori)
+            riwayat_chat.append({"role": "user", "content": pertanyaan_user})
+            riwayat_chat.append({"role": "assistant", "content": jawaban_bot})
+
+            # Batasi ingatan hanya 5 pasang chat terakhir supaya respons tetap cepat
+            if len(riwayat_chat) > 10:
+                riwayat_chat = riwayat_chat[-10:]
+
+        except Exception as e:
+            logging.error(f"Gagal memproses jawaban dari Ollama: {e}")
+            print("Bot: Maaf, sistem backend lokal saya sedang sibuk. Silakan coba lagi.\n")
+
+# ====================================================================
+# 5. MENU UTAMA INTERFACES
+# ====================================================================
+if __name__ == "__main__":
+    while True:
+        print("\n" + "╔═════════════════════════════════════════╗")
+        print("║       MENU UTAMA CHATBOT MEDICAL RAG    ║")
+        print("╚═════════════════════════════════════════╝")
+        print("1. [Upload] Tambah Berkas Buku/Jurnal PDF Baru")
+        print("2. [Konsultasi] Mulai Tanya Jawab dengan Bot")
+        print("3. [Exit] Keluar dari Aplikasi")
+        
+        pilihan = input("\nMasukkan pilihan menu (1/2/3): ").strip()
+        
+        if pilihan == "1":
+            upload_via_explorer()
+        elif pilihan == "2":
+            rag_chat()
+        elif pilihan == "3":
+            print("Aplikasi dimatikan secara aman. Goodbye!")
+            break
+        else:
+            print("❌ Pilihan salah! Ketik angka 1, 2, atau 3.")
